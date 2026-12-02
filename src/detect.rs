@@ -197,7 +197,7 @@ mod tests {
 
     fn project(repo: &str) -> Project {
         Project { repo: repo.into(), prereleases: false, release: Release { tag_name: "v1.0".into(), assets: vec![] },
-            installed: None, preferred_name: None, preferred_tag: String::new(), source: None, detected: None, declined: vec![] }
+            installed: None, preferred_name: None, preferred_tag: String::new(), source: None, detected: None, declined: vec![], folder: None }
     }
     fn program(key: &str, name: &str, version: &str, link: &str) -> Program {
         Program { key: key.into(), name: name.into(), version: version.into(), publisher: String::new(), links: vec![link.into()] }

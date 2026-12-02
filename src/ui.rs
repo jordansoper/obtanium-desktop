@@ -17,9 +17,9 @@ const SELECTION_CHANGED: usize = 1;
 
 // Window size limits and default size, in device-independent pixels (96 DPI).
 const MIN_WIDTH: i32 = 690;
-const MIN_HEIGHT: i32 = 640;
+const MIN_HEIGHT: i32 = 672;
 const START_WIDTH: i32 = 780;
-const START_HEIGHT: i32 = 690;
+const START_HEIGHT: i32 = 722;
 
 // Commands.
 const ADD: usize = 101;
@@ -42,6 +42,9 @@ const TRACK: usize = 117;
 const VIEW: usize = 118;
 const BACK: usize = 119;
 const LOCATE: usize = 121;
+const SET_APP: usize = 122;
+const OPEN_APP: usize = 123;
+const CLEAR_APP: usize = 124;
 /// Posted to ourselves after the window moves to a monitor with another scale.
 const RESCALE: usize = 120;
 /// What the dialog keyboard handling sends for Enter and Escape.
@@ -63,7 +66,7 @@ const INPUT_FRAME: usize = 209;
 const PROJECT_COLUMNS: [&str; 4] = ["Project", "Installed", "Latest", "Status"];
 const SEARCH_COLUMNS: [&str; 4] = ["Repository", "Language", "Stars", "Last update"];
 /// Controls that only apply to one of those views.
-const PROJECT_ONLY: [usize; 8] = [LOCATE, LABEL_ASSET, ASSETS, INSTALL, DOWNLOAD, MARK, REMOVE, CHECK];
+const PROJECT_ONLY: [usize; 11] = [LOCATE, SET_APP, OPEN_APP, CLEAR_APP, LABEL_ASSET, ASSETS, INSTALL, DOWNLOAD, MARK, REMOVE, CHECK];
 const SEARCH_ONLY: [usize; 2] = [TRACK, BACK];
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
@@ -81,8 +84,8 @@ fn confirm(h: HWND, s: &str) -> bool {
 }
 
 /// Shows the Windows folder chooser. Returns None if the user cancels.
-fn pick_folder(owner: HWND) -> Option<PathBuf> {
-    let title = wide("Choose where obtanium-desktop saves downloads");
+fn pick_folder(owner: HWND, title: &str) -> Option<PathBuf> {
+    let title = wide(title);
     unsafe {
         let mut info: BROWSEINFOW = std::mem::zeroed();
         info.hwndOwner = owner;
@@ -119,6 +122,11 @@ fn pick_program(owner: HWND) -> Option<PathBuf> {
 }
 
 /// Opens a folder or web address with whatever Windows uses for it.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    norm(a) == norm(b)
+}
+
 fn open_target(owner: HWND, target: &OsStr) -> Result<()> {
     let path: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
     let code = unsafe { ShellExecuteW(owner, wide("open").as_ptr(), path.as_ptr(), null(), null(), SW_SHOWNORMAL) };
@@ -195,8 +203,8 @@ fn layout(h: HWND) {
         let actions_y = folder_y - 10 - 30;
         let asset_y = actions_y - 10 - 24;
         let asset_label_y = asset_y - 22;
-        // Three lines of body text; shorter than this clips the last one.
-        let details_y = asset_label_y - 8 - 64;
+        // Four lines of body text, with room for one to wrap.
+        let details_y = asset_label_y - 8 - 96;
         let list_y = 160;
         let list_h = (details_y - 12 - list_y).max(80);
 
@@ -216,9 +224,12 @@ fn layout(h: HWND) {
         place(PRERELEASE, M, 104, 320, 24);
         place(LABEL_LIST, M, 136, inner, 20);
         place(LIST, M, list_y, inner, list_h);
-        place(DETAILS, M, details_y, inner - 140 - 8, 64);
-        place(VIEW, width - M - 140, details_y, 140, 30);
-        place(LOCATE, width - M - 140, details_y + 34, 140, 30);
+        place(DETAILS, M, details_y, inner - 2 * 120 - 16, 96);
+        place(VIEW, width - M - 2 * 120 - 8, details_y, 120, 28);
+        place(LOCATE, width - M - 120, details_y, 120, 28);
+        place(SET_APP, width - M - 2 * 120 - 8, details_y + 32, 120, 28);
+        place(OPEN_APP, width - M - 120, details_y + 32, 120, 28);
+        place(CLEAR_APP, width - M - 2 * 120 - 8, details_y + 64, 120, 28);
         place(LABEL_ASSET, M, asset_label_y, inner, 20);
         place(ASSETS, M, asset_y, inner, 200); // drop-down height; buttons below sit on top of it
         place(INSTALL, M, actions_y, 140, 30);
@@ -322,6 +333,7 @@ enum Event {
     Checked(Vec<(String, std::result::Result<Release,String>)>, Scanned),
     File(PathBuf, Option<Opened>),
     Located(String, String, Scan),
+    Extracted(String, String, PathBuf, Scanned),
     Found(String, Vec<Found>),
 }
 
@@ -411,6 +423,9 @@ impl Window {
         make("BUTTON", "Track project", TRACK, 0);
         make("BUTTON", "Open on GitHub", VIEW, 0);
         make("BUTTON", "Locate program", LOCATE, 0);
+        make("BUTTON", "Set app folder", SET_APP, 0);
+        make("BUTTON", "Open app folder", OPEN_APP, 0);
+        make("BUTTON", "Clear app folder", CLEAR_APP, 0);
         make("BUTTON", "Back to tracked projects", BACK, 0);
         child(h, font, "STATIC", "", FOLDER, SS_PATHELLIPSIS | SS_NOPREFIX | SS_CENTERIMAGE);
         make("BUTTON", "Change folder", CHANGE_FOLDER, 0);
@@ -557,6 +572,9 @@ impl Window {
             .is_some_and(|v| detect::compare(v, &p.release.tag_name).is_some()));
         set(MARK, idle && has_project && !known);
         set(LOCATE, idle && has_project);
+        set(SET_APP, idle && has_project);
+        set(OPEN_APP, project.is_some_and(|p| p.folder.is_some()));
+        set(CLEAR_APP, idle && project.is_some_and(|p| p.folder.is_some()));
         set(REMOVE, idle && has_project);
 
         caption(self.item(LABEL_LIST), &match &self.found {
@@ -599,7 +617,11 @@ impl Window {
                 } else {
                     "Choose the Windows file to follow. Install opens EXE and MSI files and ZIP archives.".to_owned()
                 };
-                format!("{}   ·   {}\nInstalled: {}   ·   Latest: {}\n{}", p.repo, channel, installed, p.release.tag_name, files)
+                let folder = match &p.folder {
+                    Some(dir) => format!("App folder: {dir}\nA ZIP update is extracted into it, replacing files of the same name."),
+                    None => "No app folder set. Choose Set app folder to extract ZIP updates into your portable app.".to_owned(),
+                };
+                format!("{}   ·   {}\nInstalled: {}   ·   Latest: {}\n{}\n{}", p.repo, channel, installed, p.release.tag_name, files, folder)
             }
         };
         caption(self.item(DETAILS), &details);
@@ -718,6 +740,11 @@ impl Window {
             fs::create_dir_all(&dir)?;
             return open_target(self.h, dir.as_os_str());
         }
+        if id == OPEN_APP {
+            let Some(dir) = self.selected().filter(|_| self.found.is_none()).and_then(|i| self.projects[i].folder.clone()) else {return Ok(())};
+            if !Path::new(&dir).is_dir() { return Err("That folder no longer exists. Choose Set app folder to pick it again.".into()); }
+            return open_target(self.h, OsStr::new(&dir));
+        }
         if id == LIST {
             if code == SELECTION_CHANGED { self.sync(); }
             return Ok(());
@@ -742,7 +769,7 @@ impl Window {
             QUIT => { unsafe {DestroyWindow(self.h);} }
             CHECK => self.refresh(),
             CHANGE_FOLDER => {
-                if let Some(dir) = pick_folder(self.h) {
+                if let Some(dir) = pick_folder(self.h, "Choose where obtanium-desktop saves downloads") {
                     tracker::set_download_dir(&dir)?;
                     self.show_folder();
                     self.say("New downloads go to this folder. Files already downloaded stay where they are.");
@@ -766,6 +793,26 @@ impl Window {
                 self.found = None;
                 self.render(None);
                 self.say("");
+            }
+            CLEAR_APP => {
+                let Some(i) = self.selected().filter(|_| self.found.is_none()) else {return Ok(())};
+                if self.projects[i].folder.is_some() && confirm(self.h,&format!("Forget the app folder for {}? Files in it are not touched.",self.projects[i].repo)) {
+                    let mut updated = self.projects.clone();
+                    updated[i].folder = None;
+                    self.persist(updated, Some(i))?;
+                    self.say("App folder cleared.");
+                }
+            }
+            SET_APP => {
+                let Some(i) = self.selected().filter(|_| self.found.is_none()) else {return Ok(())};
+                let title = format!("Choose the folder {} is saved in", self.projects[i].repo);
+                if let Some(dir) = pick_folder(self.h, &title) {
+                    let dir = dir.to_str().ok_or("That folder name cannot be saved.")?.to_owned();
+                    let mut updated = self.projects.clone();
+                    updated[i].folder = Some(dir);
+                    self.persist(updated, Some(i))?;
+                    self.say("App folder saved. Install on a ZIP release now extracts into it.");
+                }
             }
             LOCATE => {
                 let Some(i) = self.selected().filter(|_| self.found.is_none()) else {return Ok(())};
@@ -812,6 +859,27 @@ impl Window {
                         let run=id==INSTALL;
                         if run && !confirm(self.h,&format!("Open {} from {} ({})? It is downloaded first if you do not have it yet.",a.name,repo,tag)) {return Ok(());}
                         let files=detect::files(&self.projects);
+                        let lower=a.name.to_ascii_lowercase();
+                        let kind=if lower.ends_with(".zip") {Some(true)} else if lower.ends_with(".exe") {Some(false)} else {None};
+                        if let (true,Some(zip),Some(folder))=(run,kind,p.folder.clone()) {
+                            if !Path::new(&folder).is_dir() { return Err("The app folder no longer exists. Choose Set app folder to pick it again.".into()); }
+                            let target=match &p.source {
+                                Some(Source::File(f)) if Path::new(f).parent().is_some_and(|d| same_path(d,Path::new(&folder))) => PathBuf::from(f),
+                                _ => Path::new(&folder).join(&a.name),
+                            };
+                            let question=if zip {
+                                format!("Extract {} ({}) into {}?\n\nFiles with the same names are replaced. Other files in the folder stay. Close the app first if it is running.",a.name,tag,folder)
+                            } else {
+                                format!("Copy {} ({}) into {} as {}?\n\nThis is treated as a portable program, not an installer. An existing file of that name is replaced. Close the app first if it is running.",a.name,tag,folder,target.file_name().unwrap_or_default().to_string_lossy())
+                            };
+                            if !confirm(self.h,&question) {return Ok(());}
+                            self.work("Downloading and updating the app folder…",move || {
+                                let path=tracker::fetch(&repo,&tag,&a)?;
+                                if zip { tracker::extract_zip(&path,Path::new(&folder))?; } else { tracker::replace_file(&path,&target)?; }
+                                Ok(Event::Extracted(repo,tag,path,scan(&files)))
+                            });
+                            return Ok(());
+                        }
                         self.work("Getting the file…",move || {
                             let path=tracker::fetch(&repo,&tag,&a)?;
                             if !run { return Ok(Event::File(path,None)); }
@@ -844,7 +912,7 @@ impl Window {
                 let name=(release.assets.len()==1).then(|| release.assets[0].name.clone());
                 let count=release.assets.len();
                 updated.push(Project{repo:repo.clone(),prereleases,release,installed:None,preferred_name:name,preferred_tag:tag,
-                    source:None,detected:None,declined:Vec::new()});
+                    source:None,detected:None,declined:Vec::new(),folder:None});
                 let i=updated.len()-1;
                 let candidate=scanned.ok().and_then(|s| detect::apply(&mut updated[i],&s));
                 self.found=None;
@@ -891,6 +959,13 @@ impl Window {
                     self.persist(updated,Some(i))?;
                     self.say("The installed version is now read from that file.");
                 }
+            }
+            Event::Extracted(repo,tag,path,scanned) => {
+                let Some(i) = updated.iter().position(|p| p.repo==repo) else { return Ok(()) };
+                updated[i].installed=Some(tag.clone());
+                if let Ok(s)=scanned { detect::apply(&mut updated[i],&s); }
+                self.persist(updated,selected)?;
+                self.say(&format!("Updated {repo} to {tag} in the app folder. The download is saved at {}",path.display()));
             }
             Event::File(path,opened) => {
                 self.say(&format!("Saved to {}",path.display()));

@@ -15,6 +15,10 @@ obtanium-desktop reads installed versions from Windows' list of installed progra
 
 A status of **Check manually** means the installed version and the release tag cannot be compared; use **Mark as installed** when you have that release.
 
+### Portable apps
+
+For an app you unzip rather than install, select the project and click **Set app folder** to mark where it lives. **Open app folder** takes you there. Afterwards, **Install / open ZIP** on a ZIP release asks for confirmation, then extracts straight into that folder. Files with the same names are replaced and everything else (settings, saves) stays. If the ZIP wraps everything in a single top-level folder, that wrapper is skipped so the files land directly in your app folder. If the release asset is a single EXE instead, **Install** copies it into the app folder, replacing the existing program file. That is the file chosen with **Locate program** when it lives in the folder, otherwise a file with the asset's name. With a folder set, an EXE is treated as a portable program, not run as an installer. **Clear app folder** forgets the folder without touching its files. If a file to be replaced is in use, nothing is changed and the app tells you to close the program and try again.
+
 Tracking data lives in `%LOCALAPPDATA%\obtanium-desktop`. Downloads go to its `downloads` folder unless you pick another with **Change folder**. The window shows the current folder, and **Open folder** opens it. Each release gets its own `owner_repo_version` subfolder. Changing the folder leaves earlier downloads where they are. Removing a project stops tracking it and preserves its downloads. Installing updates always requires a user action. The app checks file size and compares SHA-256 when GitHub supplies a digest. Windows handles installer prompts.
 
 ## Build

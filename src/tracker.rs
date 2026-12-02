@@ -37,6 +37,9 @@ pub struct Project {
     /// Programs the user said are not this project.
     #[serde(default)]
     pub declined: Vec<String>,
+    /// The folder a portable app lives in. ZIP updates are extracted into it.
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 /// One repository returned by GitHub search.
@@ -402,9 +405,137 @@ pub fn install(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Extracts a ZIP over an app's folder. Files with the same names are replaced and
+/// other files stay. A single top-level folder inside the ZIP is skipped, so its
+/// contents land directly in `folder`. Nothing is written if a file to replace is in use.
+const EXTRACT: &str = r#"$ErrorActionPreference='Stop'
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $dest = [IO.Path]::GetFullPath($env:OBTANIUM_DESKTOP_FOLDER).TrimEnd('\')
+    if (-not (Test-Path -LiteralPath $dest -PathType Container)) { throw "The folder $dest no longer exists." }
+    $zip = [IO.Compression.ZipFile]::OpenRead($env:OBTANIUM_DESKTOP_ASSET)
+    try {
+        $entries = @($zip.Entries | ForEach-Object { [pscustomobject]@{ Entry = $_; Path = $_.FullName.Replace('\', '/') } })
+        $roots = @($entries | ForEach-Object { $_.Path.Split('/')[0] } | Sort-Object -Unique)
+        $strip = ($roots.Count -eq 1) -and (@($entries | Where-Object { -not $_.Path.StartsWith($roots[0] + '/') }).Count -eq 0)
+        $jobs = @(foreach ($e in $entries) {
+            $rel = $e.Path
+            if ($strip) { $rel = $rel.Substring($roots[0].Length + 1) }
+            if (-not $rel -or $rel.EndsWith('/')) { continue }
+            $target = [IO.Path]::GetFullPath((Join-Path $dest $rel.Replace('/', '\')))
+            if (-not $target.StartsWith($dest + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "The ZIP contains a file outside the folder: $rel" }
+            [pscustomobject]@{ Entry = $e.Entry; Target = $target }
+        })
+        $busy = @(foreach ($j in $jobs) {
+            if (Test-Path -LiteralPath $j.Target -PathType Leaf) {
+                try { [IO.File]::Open($j.Target, 'Open', 'ReadWrite', 'None').Dispose() } catch { Split-Path -Leaf $j.Target }
+            }
+        })
+        if ($busy.Count) { throw ('These files cannot be replaced. If the app is running, close it and try again: ' + (($busy | Select-Object -Unique) -join ', ')) }
+        foreach ($j in $jobs) {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($j.Target))
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($j.Entry, $j.Target, $true)
+        }
+    } finally { $zip.Dispose() }
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"#;
+
+/// Replaces one portable program file with a downloaded copy. Fails without
+/// changing anything if the existing file is in use.
+pub fn replace_file(src: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if target.is_file() {
+        fs::OpenOptions::new().write(true).share_mode(0).open(target)
+            .map_err(|_| format!("{} cannot be replaced. If the app is running, close it and try again.", target.file_name().unwrap_or_default().to_string_lossy()))?;
+    }
+    let part = target.with_extension("exe.part");
+    fs::copy(src, &part)?;
+    if let Err(e) = fs::rename(&part, target) { let _ = fs::remove_file(&part); return Err(e.into()); }
+    Ok(())
+}
+
+pub fn extract_zip(zip: &Path, folder: &Path) -> Result<()> {
+    let out = system(r"WindowsPowerShell\v1.0\powershell.exe")?
+        .args(["-NoProfile", "-NonInteractive", "-Command", EXTRACT])
+        .env("OBTANIUM_DESKTOP_ASSET", zip).env("OBTANIUM_DESKTOP_FOLDER", folder).output()?;
+    if out.status.success() { return Ok(()); }
+    let message = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Err(if message.is_empty() { format!("Extraction failed ({})", out.status) } else { message }.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn temp(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("obtanium-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn zip_of(root: &Path, entries: &[(&str, &str)]) -> PathBuf {
+        let zip = root.join("update.zip");
+        let _ = fs::remove_file(&zip);
+        let script = "Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::Open($env:OBTANIUM_DESKTOP_ASSET,'Create'); foreach($pair in ($env:OBTANIUM_TEST_ENTRIES -split ';')){ $n,$t=$pair -split '='; $e=$z.CreateEntry($n); $w=New-Object IO.StreamWriter($e.Open()); $w.Write($t); $w.Dispose() }; $z.Dispose()";
+        let list: Vec<String> = entries.iter().map(|(n, t)| format!("{n}={t}")).collect();
+        output(system(r"WindowsPowerShell\v1.0\powershell.exe").unwrap().args(["-NoProfile","-NonInteractive","-Command",script])
+            .env("OBTANIUM_DESKTOP_ASSET", &zip).env("OBTANIUM_TEST_ENTRIES", list.join(";"))).unwrap();
+        zip
+    }
+    #[test]
+    fn extracts_over_a_folder_and_skips_one_wrapper_folder() {
+        let root = temp("extract");
+        let app = root.join("app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("tool.exe"), "old").unwrap();
+        fs::write(app.join("settings.ini"), "mine").unwrap();
+        let zip = zip_of(&root, &[("Tool-2/tool.exe", "new"), ("Tool-2/lib/a.dll", "dll")]);
+        extract_zip(&zip, &app).unwrap();
+        assert_eq!(fs::read_to_string(app.join("tool.exe")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(app.join("lib").join("a.dll")).unwrap(), "dll");
+        assert_eq!(fs::read_to_string(app.join("settings.ini")).unwrap(), "mine");
+        // Two top-level entries are kept as they are.
+        let zip = zip_of(&root, &[("tool.exe", "v3"), ("docs/readme.txt", "hi")]);
+        extract_zip(&zip, &app).unwrap();
+        assert_eq!(fs::read_to_string(app.join("docs").join("readme.txt")).unwrap(), "hi");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn replaces_a_portable_program_unless_it_is_running() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp("replace");
+        let (src, target) = (root.join("new.exe"), root.join("tool.exe"));
+        fs::write(&src, "new").unwrap();
+        fs::write(&target, "old").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&target).unwrap();
+        assert!(replace_file(&src, &target).unwrap_err().to_string().contains("tool.exe"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        drop(held);
+        replace_file(&src, &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(!root.join("tool.exe.part").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn extraction_refuses_paths_outside_the_folder_and_locked_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp("refuse");
+        let app = root.join("app");
+        fs::create_dir_all(&app).unwrap();
+        let zip = zip_of(&root, &[("ok.txt", "x"), ("../evil.txt", "x")]);
+        assert!(extract_zip(&zip, &app).unwrap_err().to_string().contains("outside the folder"));
+        assert!(!app.join("ok.txt").exists() && !root.join("evil.txt").exists());
+        let zip = zip_of(&root, &[("ok.txt", "x"), ("tool.exe", "new")]);
+        fs::write(app.join("tool.exe"), "old").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(app.join("tool.exe")).unwrap();
+        let error = extract_zip(&zip, &app).unwrap_err().to_string();
+        assert!(error.contains("tool.exe"), "{error}");
+        assert!(!app.join("ok.txt").exists());
+        drop(held);
+        extract_zip(&zip, &app).unwrap();
+        assert_eq!(fs::read_to_string(app.join("tool.exe")).unwrap(), "new");
+        assert!(extract_zip(&zip, &root.join("missing")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn add_annex_when_api_returns_403() {
         let tag = "https://github.com/mattxslv/annex/releases/tag/v1.0.1";
